@@ -78,6 +78,7 @@ function harness(name) {
         isVisible: () => true, isOwnerOnly: () => definition.ownerOnly === true,
         isPlayer: () => false, isNpc: () => true,
         getIndex: () => npc.index, getAsNpc: () => npc, setPositionToFace: noop,
+        getMovementQueue: () => ({ addCheckpoint: noop }),
         getLocation: () => tile, moveTo: value => { tile = value; }, forceChat: text => { npc.chat = text; },
         remove() { npc.removed = true; },
       };
@@ -162,6 +163,7 @@ function player(level = 99, current = 99) {
     sendVarbit: (id, value) => varbits.set(id, value),
     sendConfig: (id, value) => configs.set(id, value),
     sendMessage: text => p.messages.push(text),
+    getChatboxGroupId: () => -1,
     sendInterfaceRemoval: () => p.manager?.reset?.(),
     sendCameraMoveTo: (...args) => { p.camera.push(['move', ...args]); return packet; },
     sendCameraLookAt: (...args) => { p.camera.push(['look', ...args]); return packet; },
@@ -186,6 +188,7 @@ function player(level = 99, current = 99) {
       isFull: () => p.full === true,
       adds: (id, amount) => items.set(id, (items.get(id) ?? 0) + amount),
       deleteNumber: (id, amount) => items.set(id, (items.get(id) ?? 0) - amount),
+      refreshItems: noop,
     }),
     getSkillManager: () => ({
       getMaxLevel: () => level,
@@ -194,13 +197,15 @@ function player(level = 99, current = 99) {
     }),
     getPacketSender: () => packet,
     getDialogueManager: () => p.manager,
-    getEquipment: () => ({ get: slot => (slot === core.Equipment.BODY_SLOT ? { getId: () => I.EMISSARY_ROBE_TOP } : { getId: () => I.EMISSARY_ROBE_BOTTOM }) }),
+    getEquipment: () => ({ get: slot => (slot === core.Equipment.BODY_SLOT ? { getId: () => I.EMISSARY_ROBE_TOP } : { getId: () => I.EMISSARY_ROBE_BOTTOM }), refreshItems: noop }),
+    getSpellbook: () => ({ getInterfaceId: () => 218 }),
     getLocation: () => location,
     moveTo: to => { location = to; },
+    setLocation: to => { location = to; },
     getArea: () => area,
     setArea: value => { area = value; },
     getMovementQueue: () => ({ reset() { return this; }, setBlockMovement(value) { p.blocked = value; return this; },
-      isMovementBlocked: () => p.blocked === true, didMovePreviousCycle: () => false }),
+      isMovementBlocked: () => p.blocked === true, didMovePreviousCycle: () => false, addCheckpoint: noop }),
     getPrivateArea: () => area, getHitpoints: () => 99, performAnimation: noop, performGraphic: noop,
     setUntargetable: value => { p.untargetable = value; },
 
@@ -1513,6 +1518,64 @@ test('The Final Dawn sermon takes over when the player walks into the temple at 
   assert.notEqual(p.blocked, true, 'the login entry is skipped');
   enter();
   assert.equal(p.blocked, true);
+});
+
+const walkIntoTemple = (h, p) => {
+  for (const { zone, fn } of h.zones) if (zone.minX === 1688 && zone.maxX === 1691) fn({ player: p });
+};
+const tileOf = p => [p.getLocation().getX(), p.getLocation().getY(), p.getLocation().getZ()];
+
+/** Walks into the temple at the temple stage and ticks until the sermon's first line is up. */
+function startSermon(h) {
+  const p = player();
+  h.quest.setStage(p, 3);
+  p.moveTo(new core.Location(1690, 3247, 0));
+  walkIntoTemple(h, p);
+  for (let limit = 20; !p.manager.getCurrent() && limit > 0; limit--) h.tick();
+  assert.ok(p.manager.getCurrent(), 'the sermon starts talking');
+  assert.ok(p.getArea(), 'in its own copy of the temple');
+  return p;
+}
+
+test('The Final Dawn sermon sets stage 4 once it has played out, and ends back in the temple', () => {
+  const h = harness('TheFinalDawn'), p = startSermon(h);
+  for (let limit = 300; h.quest.getStage(p) === 3 && limit > 0; limit--) {
+    const current = p.manager.getCurrent();
+    // An action step waits for its beat (the prisoner's march, the end fade); lines want Continue.
+    if (current && !(current instanceof ActionDialogue)) p.manager.advance();
+    h.tick();
+  }
+  assert.equal(h.quest.getStage(p), 4);
+  assert.ok(h.npcs.some(npc => npc.id === 14276), 'the prisoner was brought out');
+  h.tick(10);
+  assert.equal(p.getArea(), null);
+  assert.equal(p.blocked, false);
+  assert.ok(h.npcs.filter(npc => npc.__questSceneOwner === p).every(npc => npc.removed), 'the congregation goes with the scene');
+});
+
+test('The Final Dawn sermon cut short by closing the chat waits outside to be heard again', () => {
+  const h = harness('TheFinalDawn'), p = startSermon(h);
+  p.manager.advance();
+  h.tick();
+  p.manager.reset();
+  h.tick(4);
+  assert.equal(h.quest.getStage(p), 3);
+  assert.equal(p.getArea(), null);
+  assert.equal(p.blocked, false);
+  assert.deepEqual(tileOf(p), [1692, 3247, 0]);
+  walkIntoTemple(h, p);
+  h.tick(2);
+  assert.ok(p.getArea(), 'walking in plays it again');
+});
+
+test('The Final Dawn logout mid-sermon saves the player outside, still at the temple stage', () => {
+  const h = harness('TheFinalDawn'), p = startSermon(h);
+  assert.deepEqual(p.attrs.get('the-final-dawn:scene-exit'), [1692, 3247, 0], 'a server stop comes back outside');
+  for (const fn of h.hooks.onPlayerLogout) fn({ player: p });
+  assert.equal(h.quest.getStage(p), 3);
+  assert.equal(p.getArea(), null);
+  assert.deepEqual(tileOf(p), [1692, 3247, 0]);
+  assert.ok(h.npcs.every(npc => npc.removed));
 });
 
 test('The Final Dawn Enforcer patrol spots the player and cleans up at the fight', () => {
